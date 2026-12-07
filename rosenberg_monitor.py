@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """
 Monitor rosenberg-quartier.de for available STANDARD student apartments
-and send an e-mail when new ones appear.
+and send a Telegram message (and/or e-mail) when new ones appear.
 
 The unit tables (C1, C2, C3) on the page are filled by JavaScript, so a plain
 HTTP request sees them empty. This script renders the page in headless
@@ -13,19 +13,24 @@ Setup (once):
     pip install playwright
     python -m playwright install chromium
 
-E-mail settings come from environment variables:
-    SMTP_HOST      e.g. smtp.gmail.com
-    SMTP_PORT      e.g. 587 (STARTTLS) or 465 (SSL)
-    SMTP_USER      your login, e.g. you@gmail.com
-    SMTP_PASSWORD  password / app password
-    MAIL_TO        recipient (defaults to SMTP_USER)
-    STATE_BUCKET   optional: Cloud Storage bucket for the state file (cloud runs)
+Notifications are configured with environment variables. Telegram, e-mail
+or both can be used; at least one must be set up.
+
+  Telegram:
+    TELEGRAM_BOT_TOKEN  token from @BotFather, e.g. 123456:ABC-DEF...
+    TELEGRAM_CHAT_ID    your chat id (several ids separated by commas)
+
+  E-mail (optional):
+    SMTP_HOST, SMTP_PORT, SMTP_USER, SMTP_PASSWORD, MAIL_TO
+
+  Other:
+    STATE_BUCKET        optional: Cloud Storage bucket for the state file
 
 Usage:
-    python rosenberg_monitor.py              # check, e-mail if new Standard units
-    python rosenberg_monitor.py --dump       # print everything found (to verify parsing)
-    python rosenberg_monitor.py --no-email   # check, print only
-    python rosenberg_monitor.py --test-email # send a test e-mail and exit
+    python rosenberg_monitor.py               # check, notify about new Standard units
+    python rosenberg_monitor.py --dump        # print everything found (to verify parsing)
+    python rosenberg_monitor.py --no-notify   # dry run: check and print only
+    python rosenberg_monitor.py --test-notify # send a test message and exit
 """
 
 import argparse
@@ -35,6 +40,8 @@ import os
 import smtplib
 import ssl
 import sys
+import urllib.error
+import urllib.request
 from datetime import datetime
 from email.message import EmailMessage
 from pathlib import Path
@@ -213,14 +220,46 @@ def format_unit(u):
     return "\n".join(lines)
 
 
+def telegram_configured():
+    return bool(os.environ.get("TELEGRAM_BOT_TOKEN") and os.environ.get("TELEGRAM_CHAT_ID"))
+
+
+def email_configured():
+    return all(os.environ.get(k) for k in ("SMTP_HOST", "SMTP_USER", "SMTP_PASSWORD"))
+
+
+def send_telegram(text):
+    token = os.environ["TELEGRAM_BOT_TOKEN"].strip()
+    chat_ids = [c.strip() for c in os.environ["TELEGRAM_CHAT_ID"].split(",") if c.strip()]
+    if len(text) > 4000:  # Telegram limit is 4096 characters per message
+        text = text[:3990] + "\n…"
+    for chat_id in chat_ids:
+        payload = json.dumps({
+            "chat_id": chat_id,
+            "text": text,
+            "link_preview_options": {"is_disabled": True},
+        }).encode()
+        req = urllib.request.Request(
+            f"https://api.telegram.org/bot{token}/sendMessage",
+            data=payload, headers={"Content-Type": "application/json"})
+        try:
+            with urllib.request.urlopen(req, timeout=30) as resp:
+                result = json.loads(resp.read())
+        except urllib.error.HTTPError as e:
+            # Telegram explains the problem in the body (e.g. "chat not found")
+            detail = e.read().decode(errors="replace")
+            raise RuntimeError(f"Telegram error {e.code}: {detail}") from None
+        if not result.get("ok"):
+            raise RuntimeError(f"Telegram error: {result}")
+        log(f"Telegram message sent to chat {chat_id}")
+
+
 def send_email(subject, body):
     host = os.environ.get("SMTP_HOST")
     port = int(os.environ.get("SMTP_PORT", "587"))
     user = os.environ.get("SMTP_USER")
     password = os.environ.get("SMTP_PASSWORD")
     to = os.environ.get("MAIL_TO") or user
-    if not (host and user and password and to):
-        raise RuntimeError("Set SMTP_HOST, SMTP_USER, SMTP_PASSWORD (and optionally SMTP_PORT, MAIL_TO).")
 
     msg = EmailMessage()
     msg["Subject"] = subject
@@ -241,15 +280,44 @@ def send_email(subject, body):
     log(f"E-mail sent to {to}")
 
 
+def notify(subject, body):
+    """Send via every configured channel. Raises only if nothing got through."""
+    channels = []
+    if telegram_configured():
+        channels.append(("Telegram", lambda: send_telegram(f"{subject}\n\n{body}")))
+    if email_configured():
+        channels.append(("E-mail", lambda: send_email(subject, body)))
+    if not channels:
+        raise RuntimeError("No notification channel configured: set TELEGRAM_BOT_TOKEN "
+                           "and TELEGRAM_CHAT_ID (or the SMTP_* variables).")
+    delivered = 0
+    for name, send in channels:
+        try:
+            send()
+            delivered += 1
+        except Exception as e:
+            log(f"ERROR sending {name}: {e}")
+    if not delivered:
+        raise RuntimeError("all notification channels failed")
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--dump", action="store_true", help="print all parsed tables/rows and save debug files")
-    ap.add_argument("--no-email", action="store_true", help="do not send e-mail")
-    ap.add_argument("--test-email", action="store_true", help="send a test e-mail and exit")
+    ap.add_argument("--no-notify", "--no-email", dest="no_notify", action="store_true",
+                    help="dry run: do not notify and do not save state")
+    ap.add_argument("--test-notify", "--test-email", dest="test_notify", action="store_true",
+                    help="send a test message and exit")
     args = ap.parse_args()
 
-    if args.test_email:
-        send_email("Rosenberg monitor: test", f"Test e-mail from rosenberg_monitor.py\n{URL}")
+    if args.test_notify:
+        try:
+            notify("✅ Rosenberg monitor: test",
+                   f"Notifications work. You will get a message here when a new "
+                   f"Standard apartment is listed.\n{URL}")
+        except Exception as e:
+            log(f"ERROR: {e}")
+            return 3
         return 0
 
     try:
@@ -286,17 +354,17 @@ def main():
                 + "\n\n".join(format_unit(u) for u in new)
                 + f"\n\nCheck & apply: {URL}\nContact: https://rosenberg-quartier.de/kontakt\n")
         print(body)
-        if not args.no_email:
+        if not args.no_notify:
             try:
-                send_email(f"Rosenberg-Quartier: {len(new)} Standard apartment(s) available", body)
+                notify(f"🏠 Rosenberg-Quartier: {len(new)} Standard apartment(s) available", body)
             except Exception as e:
-                log(f"ERROR sending e-mail: {e}")
+                log(f"ERROR: {e}")
                 return 3  # state not saved, so the next run tries again
     else:
         log("No new Standard apartments.")
 
-    if args.no_email:
-        log("Dry run (--no-email): state not saved.")
+    if args.no_notify:
+        log("Dry run (--no-notify): state not saved.")
     elif set(state["seen"]) != set(old_seen) or not (STATE_BUCKET or STATE_FILE.exists()):
         save_state(state)  # only written when the listing changes
     return 0
